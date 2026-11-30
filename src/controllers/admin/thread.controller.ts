@@ -7,6 +7,7 @@ import { emails } from "../../services/email.service";
 import { emitTo, rooms } from "../../socket/realtime";
 import { env } from "../../config/env";
 import { audit } from "../../services/audit.service";
+import { chatPurgeAt } from "../../services/chat/purge.service";
 
 /* Customer messages & change requests from My OneVaya (and the AI concierge). */
 
@@ -48,11 +49,6 @@ export async function setThreadStatus(req: Request, res: Response) {
 }
 
 // ── AI chat logs (review answers, pick up hand-overs) ──
-const DAY = 24 * 60 * 60 * 1000;
-
-/** When an archived chat may be deleted for good (undefined while it isn't archived). */
-const deletableAfter = (archivedAt?: Date | null) => (archivedAt ? new Date(archivedAt.getTime() + env.CHAT_DELETE_GRACE_DAYS * DAY) : undefined);
-const withRetention = <T extends { archivedAt?: Date | null }>(c: T) => ({ ...c, deletableAfter: deletableAfter(c.archivedAt) });
 
 /** ?archived=true lists the archive; otherwise only active chats. ?handoff=true narrows to hand-overs. */
 export async function listChats(req: Request, res: Response) {
@@ -63,13 +59,13 @@ export async function listChats(req: Request, res: Response) {
     ChatConversation.find(filter).populate("customer", "name email").sort(req.query.archived === "true" ? "-archivedAt" : "-updatedAt").skip(skip).limit(limit).lean(),
     ChatConversation.countDocuments(filter),
   ]);
-  ok(res, rows.map(withRetention), 200, { page, limit, total });
+  ok(res, rows, 200, { page, limit, total });
 }
 
 export async function getChat(req: Request, res: Response) {
   const c = await ChatConversation.findById(req.params.id).populate("customer", "name email").lean();
   if (!c) throw ApiError.notFound("Chat not found");
-  ok(res, withRetention(c));
+  ok(res, c);
 }
 
 const chatSummary = (c: { messages: unknown[]; customer?: unknown; createdAt?: Date; updatedAt?: Date }) => ({
@@ -91,7 +87,7 @@ export async function archiveChat(req: Request, res: Response) {
   await c.save();
   await audit(req, "chat.archive", "chat", c._id, `Archived a chat (${c.messages.length} messages)`, chatSummary(c));
   emitTo(rooms.staff, "chat:activity", { conversationId: String(c._id), archived: true });
-  ok(res, withRetention(c.toObject()));
+  ok(res, c.toObject());
 }
 
 /** POST /admin/chats/:id/restore: puts an archived chat back in the working list. */
@@ -103,24 +99,22 @@ export async function restoreChat(req: Request, res: Response) {
   await c.save();
   await audit(req, "chat.restore", "chat", c._id, `Restored a chat (${c.messages.length} messages)`, chatSummary(c));
   emitTo(rooms.staff, "chat:activity", { conversationId: String(c._id), archived: false });
-  ok(res, withRetention(c.toObject()));
+  ok(res, c.toObject());
 }
 
 /**
- * DELETE /admin/chats/:id (admin only): permanent. Safeguards: the chat must be archived first, and for
- * CHAT_DELETE_GRACE_DAYS days, so a mistake can still be undone. The action is logged (counts and dates only).
+ * DELETE /admin/chats/:id (admin only): a soft delete. The chat leaves every list at once and sits in the Trash for
+ * CHAT_DELETE_GRACE_DAYS days (an admin can still restore it); then a scheduled job erases it for good
+ * (services/chat/purge.service). Logged (counts and dates only).
  */
 export async function deleteChat(req: Request, res: Response) {
   const c = await ChatConversation.findById(req.params.id);
   if (!c) throw ApiError.notFound("Chat not found");
-  if (!c.archivedAt) throw new ApiError(409, "Archive this chat first. Chats are only deleted from the archive.");
-  const allowedFrom = deletableAfter(c.archivedAt)!;
-  if (Date.now() < allowedFrom.getTime()) {
-    const days = Math.ceil((allowedFrom.getTime() - Date.now()) / DAY);
-    throw new ApiError(409, `Archived chats are kept for ${env.CHAT_DELETE_GRACE_DAYS} days before they can be deleted. Try again in ${days} day${days === 1 ? "" : "s"}.`);
-  }
-  await audit(req, "chat.delete", "chat", c._id, `Permanently deleted a chat (${c.messages.length} messages)`, { ...chatSummary(c), archivedAt: c.archivedAt });
-  await c.deleteOne();
+  const now = new Date(); // any chat can be deleted, even one still waiting for a reply: it stays restorable in the Trash
+  c.set({ deletedAt: now, deletedBy: req.user!.id });
+  await c.save({ validateModifiedOnly: true });
+  const purgeAt = chatPurgeAt(now);
+  await audit(req, "chat.delete", "chat", c._id, `Deleted a chat (${c.messages.length} messages). Erased for good on ${purgeAt.toISOString().slice(0, 10)}`, { ...chatSummary(c), purgeAt });
   emitTo(rooms.staff, "chat:activity", { conversationId: String(c._id), removed: true });
-  ok(res, { deleted: true });
+  ok(res, { deleted: true, purgeAt });
 }

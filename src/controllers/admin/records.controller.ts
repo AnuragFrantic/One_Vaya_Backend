@@ -1,6 +1,7 @@
 import type { Request, Response } from "express";
 import type { Model, Types } from "mongoose";
-import { Booking, Invoice, Lead, Payment, Quote, Thread, TravelDocument, User } from "../../models";
+import { Booking, ChatConversation, Invoice, Lead, Payment, Quote, Thread, TravelDocument, User } from "../../models";
+import { chatPurgeAt } from "../../services/chat/purge.service";
 import { ApiError } from "../../utils/ApiError";
 import { ok } from "../../utils/respond";
 import { audit } from "../../services/audit.service";
@@ -18,6 +19,8 @@ type Spec = {
   title: (d: Doc) => string; // what the person sees in the Trash
   /** Why this record can't be deleted right now (it is still needed by other records). */
   blocker?: (d: Doc, req: Request) => Promise<string | undefined>;
+  /** Some records are erased for good by a scheduled job: when (shown in the Trash). */
+  purgeAt?: (d: Doc) => Date;
   /** Why this record can't be restored right now. */
   restoreBlocker?: (d: Doc) => Promise<string | undefined>;
 };
@@ -73,6 +76,13 @@ const SPECS: Record<string, Spec> = {
       }
       return undefined;
     },
+  },
+  chats: {
+    entity: "chat",
+    model: ChatConversation,
+    ref: (d) => String(d._id).slice(-6),
+    title: (d) => `AI chat · ${plural(d.messages?.length ?? 0, "message")}`,
+    purgeAt: (d) => chatPurgeAt(d.deletedAt),
   },
   threads: { entity: "thread", model: Thread, ref: (d) => String(d._id).slice(-6), title: (d) => d.subject },
   invoices: {
@@ -144,6 +154,7 @@ export async function listTrash(req: Request, res: Response) {
           ref: spec.ref(d),
           title: spec.title(d),
           deletedAt: d.deletedAt,
+          purgeAt: spec.purgeAt?.(d),
           deletedBy: d.deletedBy?.name,
         }));
       }),

@@ -108,7 +108,10 @@ const conversationSchema = new Schema(
     // Archived chats are hidden from the working list but kept; they can be restored, or deleted after the grace period.
     archivedAt: { type: Date, index: true },
     archivedBy: { type: Types.ObjectId, ref: "User" },
+    // Deleted chats leave every list at once; a scheduled job erases them for good after CHAT_DELETE_GRACE_DAYS.
+    ...softDeleteFields,
   },
   { timestamps: true },
 );
+conversationSchema.plugin(softDelete);
 export const ChatConversation = model("ChatConversation", conversationSchema);

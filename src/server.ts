@@ -7,6 +7,7 @@ import { createApp } from "./app";
 import { logger } from "./utils/logger";
 import { initSocket } from "./socket";
 import { ensureLookups } from "./services/lookup.service";
+import { purgeDeletedChats } from "./services/chat/purge.service";
 
 /** Let's Encrypt certificate on the live server (orionaiglobal.com). */
 const LIVE_SSL = {
@@ -48,6 +49,9 @@ async function main() {
   }
   // Categories / areas / regions lists: first-time values + any value existing records already use.
   await ensureLookups();
+  // Deleted chats are erased for good after CHAT_DELETE_GRACE_DAYS: once now, then every 6 hours.
+  await purgeDeletedChats();
+  setInterval(() => void purgeDeletedChats(), 6 * 60 * 60 * 1000).unref();
 
   const app = createApp();
   const { server, protocol } = createServer(app);
